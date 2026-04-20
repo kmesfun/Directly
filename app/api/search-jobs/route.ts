@@ -15,66 +15,89 @@ export type Job = {
   salary?: string;
 };
 
-// JSearch (RapidAPI) — covers LinkedIn, Indeed, Glassdoor, ZipRecruiter, Google Jobs
-async function searchJSearch(query: string, location: string): Promise<Job[]> {
-  const key = process.env.RAPIDAPI_KEY;
-  if (!key) return [];
-  const url = `https://jsearch.p.rapidapi.com/search?query=${encodeURIComponent(
-    query + " " + location
-  )}&page=1&num_pages=1`;
-  const res = await fetch(url, {
-    headers: {
-      "X-RapidAPI-Key": key,
-      "X-RapidAPI-Host": "jsearch.p.rapidapi.com",
-    },
-  });
-  if (!res.ok) return [];
-  const data = await res.json();
-  return (data.data || []).map((j: any): Job => ({
-    id: j.job_id,
-    title: j.job_title,
-    company: j.employer_name,
-    location: [j.job_city, j.job_state, j.job_country].filter(Boolean).join(", "),
-    description: j.job_description || "",
-    url: j.job_apply_link || j.job_google_link,
-    source: j.job_publisher || "JSearch",
-    postedAt: j.job_posted_at_datetime_utc,
-    salary:
-      j.job_min_salary && j.job_max_salary
-        ? `$${j.job_min_salary}–$${j.job_max_salary}`
-        : undefined,
-  }));
+// Remotive — 100% free, no API key required, remote jobs
+async function searchRemotive(query: string): Promise<Job[]> {
+  try {
+    const url = `https://remotive.com/api/remote-jobs?search=${encodeURIComponent(query)}&limit=20`;
+    const res = await fetch(url, { headers: { Accept: "application/json" } });
+    if (!res.ok) return [];
+    const data = await res.json();
+    return (data.jobs || []).map((j: any): Job => ({
+      id: `remotive-${j.id}`,
+      title: j.title,
+      company: j.company_name,
+      location: j.candidate_required_location || "Remote",
+      description: j.description || "",
+      url: j.url,
+      source: "Remotive",
+      postedAt: j.publication_date,
+      salary: j.salary || undefined,
+    }));
+  } catch {
+    return [];
+  }
 }
 
-// Adzuna — free API, covers many aggregators
+// The Muse — free API key (unlimited), or keyless with rate limiting
+// Sign up free: https://www.themuse.com/developers/api/v2
+async function searchTheMuse(query: string): Promise<Job[]> {
+  const key = process.env.THE_MUSE_API_KEY;
+  const keyParam = key ? `&api_key=${key}` : "";
+  try {
+    // The Muse uses category-based search; we search via keyword in the name
+    const url = `https://www.themuse.com/api/public/jobs?category=${encodeURIComponent(query)}&page=0&descending=true${keyParam}`;
+    const res = await fetch(url, { headers: { Accept: "application/json" } });
+    if (!res.ok) return [];
+    const data = await res.json();
+    return (data.results || []).map((j: any): Job => ({
+      id: `muse-${j.id}`,
+      title: j.name,
+      company: j.company?.name || "Unknown",
+      location: j.locations?.map((l: any) => l.name).join(", ") || "Unknown",
+      description: j.contents || "",
+      url: j.refs?.landing_page || "",
+      source: "The Muse",
+      postedAt: j.publication_date,
+    }));
+  } catch {
+    return [];
+  }
+}
+
+// Adzuna — free tier: 250 calls/day
+// Sign up free: https://developer.adzuna.com
 async function searchAdzuna(query: string, location: string): Promise<Job[]> {
   const id = process.env.ADZUNA_APP_ID;
   const key = process.env.ADZUNA_API_KEY;
   if (!id || !key) return [];
-  const country = (process.env.ADZUNA_COUNTRY || "us").toLowerCase();
-  const url =
-    `https://api.adzuna.com/v1/api/jobs/${country}/search/1` +
-    `?app_id=${id}&app_key=${key}&results_per_page=20` +
-    `&what=${encodeURIComponent(query)}` +
-    `&where=${encodeURIComponent(location)}` +
-    `&content-type=application/json`;
-  const res = await fetch(url);
-  if (!res.ok) return [];
-  const data = await res.json();
-  return (data.results || []).map((j: any): Job => ({
-    id: String(j.id),
-    title: j.title,
-    company: j.company?.display_name || "Unknown",
-    location: j.location?.display_name || "",
-    description: j.description || "",
-    url: j.redirect_url,
-    source: "Adzuna",
-    postedAt: j.created,
-    salary:
-      j.salary_min && j.salary_max
-        ? `$${Math.round(j.salary_min)}–$${Math.round(j.salary_max)}`
-        : undefined,
-  }));
+  try {
+    const country = (process.env.ADZUNA_COUNTRY || "us").toLowerCase();
+    const url =
+      `https://api.adzuna.com/v1/api/jobs/${country}/search/1` +
+      `?app_id=${id}&app_key=${key}&results_per_page=20` +
+      `&what=${encodeURIComponent(query)}` +
+      `&where=${encodeURIComponent(location)}` +
+      `&content-type=application/json`;
+    const res = await fetch(url);
+    if (!res.ok) return [];
+    const data = await res.json();
+    return (data.results || []).map((j: any): Job => ({
+      id: `adzuna-${j.id}`,
+      title: j.title,
+      company: j.company?.display_name || "Unknown",
+      location: j.location?.display_name || "",
+      description: j.description || "",
+      url: j.redirect_url,
+      source: "Adzuna",
+      postedAt: j.created,
+      salary:
+        j.salary_min && j.salary_max
+          ? `$${Math.round(j.salary_min).toLocaleString()}–$${Math.round(j.salary_max).toLocaleString()}`
+          : undefined,
+    }));
+  } catch {
+    return [];
+  }
 }
 
 export async function POST(req: NextRequest) {
@@ -84,8 +107,13 @@ export async function POST(req: NextRequest) {
   };
   if (!titles?.length) return NextResponse.json({ jobs: [] });
 
+  // Fan out all searches in parallel
   const results = await Promise.all(
-    titles.flatMap((t) => [searchJSearch(t, location), searchAdzuna(t, location)])
+    titles.flatMap((t) => [
+      searchRemotive(t),
+      searchTheMuse(t),
+      searchAdzuna(t, location),
+    ])
   );
   const merged = results.flat();
 

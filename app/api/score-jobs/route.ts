@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import Anthropic from "@anthropic-ai/sdk";
+import { groqChat } from "@/lib/groq";
 
 export const runtime = "nodejs";
 export const maxDuration = 120;
@@ -9,35 +9,27 @@ export async function POST(req: NextRequest) {
     resume: string;
     jobs: { id: string; title: string; company: string; description: string }[];
   };
-  if (!process.env.ANTHROPIC_API_KEY)
-    return NextResponse.json({ error: "Missing ANTHROPIC_API_KEY" }, { status: 500 });
 
-  const client = new Anthropic();
+  if (!process.env.GROQ_API_KEY)
+    return NextResponse.json({ error: "Missing GROQ_API_KEY" }, { status: 500 });
+
   const compact = jobs.map((j) => ({
     id: j.id,
     title: j.title,
     company: j.company,
-    description: j.description.slice(0, 1500),
+    description: j.description.slice(0, 1200),
   }));
 
-  const msg = await client.messages.create({
-    model: "claude-sonnet-4-6",
-    max_tokens: 4000,
-    system:
-      "You are an expert technical recruiter. Score how well each job matches the candidate's resume on a 0–100 scale. Return ONLY JSON: {scores:[{id, score, reasons:[string,string,string], gaps:[string]}]}",
-    messages: [
-      {
-        role: "user",
-        content: `RESUME:\n${resume.slice(0, 8000)}\n\nJOBS:\n${JSON.stringify(compact)}\n\nReturn only JSON.`,
-      },
-    ],
-  });
-
-  const text = msg.content.find((b) => b.type === "text")?.text || "{}";
-  const json = text.match(/\{[\s\S]*\}/)?.[0] || "{}";
   try {
+    const text = await groqChat(
+      "You are an expert technical recruiter. Score how well each job matches the candidate's resume on a 0–100 scale. Return ONLY valid JSON with no markdown, no code fences: {\"scores\":[{\"id\":\"...\",\"score\":85,\"reasons\":[\"reason1\",\"reason2\",\"reason3\"],\"gaps\":[\"gap1\"]}]}",
+      `RESUME:\n${resume.slice(0, 6000)}\n\nJOBS:\n${JSON.stringify(compact)}\n\nReturn only JSON.`
+    );
+
+    const json = text.match(/\{[\s\S]*\}/)?.[0] || "{}";
     return NextResponse.json(JSON.parse(json));
-  } catch {
+  } catch (e: any) {
+    console.error("score-jobs error:", e.message);
     return NextResponse.json({ scores: [] });
   }
 }
